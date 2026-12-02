@@ -50,17 +50,22 @@ class ManifestDocumentationPointer(BaseModel):
 
 
 class ManifestRailModule(BaseModel):
-    """A built-in guardrail library module and the Colang flows it provides in this build.
+    """A built-in rail from the engine-neutral rail catalog in this build.
 
-    Modules excluded at build time by `scripts/filter_guardrails.py` (closed-source
-    guardrails, per `scripts/provider-list.yaml`) do not appear here even though they
-    exist upstream -- this is the fork/upstream rail delta.
+    Sourced from `default_rail_catalog().manifests` (the same catalog IORails and
+    LLMRails use), not from walking Colang files. Modules removed at build time by
+    `scripts/filter_guardrails.py` simply lack a `rail.py` on disk and do not appear.
     """
 
-    name: str = Field(description="Guardrail library module name, e.g. 'self_check' or 'jailbreak_detection'.")
-    flows: List[str] = Field(
+    name: str = Field(
+        description="Rail catalog manifest name, e.g. 'self_check.input_check' or 'jailbreak_detection'."
+    )
+    surfaces: List[str] = Field(
         default_factory=list,
-        description="Names of the Colang flows this module defines, usable in rails.input/output/retrieval.flows.",
+        description=(
+            "Surface names this rail exposes across engines. For LLMRails these are typically "
+            "referenced from rails.*.flows; for IORails they are the configured surface names."
+        ),
     )
 
 
@@ -107,7 +112,7 @@ class CapabilityManifest(BaseModel):
     integration: TrustyAINemoCRDVersion
     rails: List[ManifestRailModule] = Field(
         default_factory=list,
-        description="Built-in guardrail library modules present in this build and the flows they provide.",
+        description="Built-in rails from the engine-neutral rail catalog present in this build.",
     )
     actions: List[ManifestAction] = Field(
         default_factory=list,

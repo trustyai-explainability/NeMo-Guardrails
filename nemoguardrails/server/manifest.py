@@ -31,7 +31,7 @@ from typing import AsyncIterator, Dict, List, Optional
 from fastapi import APIRouter, FastAPI, HTTPException, Request
 
 from nemoguardrails import __version__
-from nemoguardrails.rails.llm.library_loader import iter_parsed_library_colang
+from nemoguardrails.manifests import RailCatalog, default_rail_catalog
 from nemoguardrails.server.schemas.manifest import (
     CapabilityManifest,
     ManifestAction,
@@ -98,9 +98,6 @@ _FORK_INTEGRATION = TrustyAINemoCRDVersion(
     },
 )
 
-_RAIL_FLOWS_COLANG_VERSION = "1.0"
-
-
 def _iter_routes(routes):
     """Recursively flatten a FastAPI/Starlette route tree."""
     for route in routes:
@@ -148,21 +145,20 @@ def _discover_fork_endpoints(routes) -> list[ManifestEndpoint]:
     return endpoints
 
 
-def _discover_library_rails(library_path: Optional[str] = None) -> list[ManifestRailModule]:
-    """Discover built-in guardrail modules via the shared ``LLMRails`` library loader."""
-    modules: dict = {}
+def _discover_library_rails(catalog: Optional[RailCatalog] = None) -> list[ManifestRailModule]:
+    """Discover built-in rails from the engine-neutral rail catalog.
 
-    for module_name, _filename, _full_path, content in iter_parsed_library_colang(
-        _RAIL_FLOWS_COLANG_VERSION,
-        library_path=library_path,
-        skip_errors=True,
-    ):
-        if not module_name:
-            continue
-        flow_names = {flow["id"] for flow in content.get("flows", []) if flow.get("id")}
-        modules.setdefault(module_name, set()).update(flow_names)
-
-    return [ManifestRailModule(name=name, flows=sorted(flows)) for name, flows in sorted(modules.items()) if flows]
+    Uses ``default_rail_catalog().manifests`` -- the same source IORails and the
+    rail-compilation path use -- rather than walking or parsing Colang files.
+    """
+    catalog = default_rail_catalog() if catalog is None else catalog
+    return [
+        ManifestRailModule(
+            name=name,
+            surfaces=sorted({surface.name for surface in manifest.surfaces}),
+        )
+        for name, manifest in sorted(catalog.manifests.items())
+    ]
 
 
 def _discover_config_ids(app) -> list[str]:

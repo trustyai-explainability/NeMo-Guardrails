@@ -57,7 +57,6 @@ from nemoguardrails.colang.v1_0.runtime.flows import _get_flow_params, _normaliz
 from nemoguardrails.colang.v1_0.runtime.runtime import Runtime, RuntimeV1_0
 from nemoguardrails.colang.v2_x.runtime.flows import Action, State
 from nemoguardrails.colang.v2_x.runtime.runtime import RuntimeV2_x
-from nemoguardrails.rails.llm.library_loader import iter_parsed_library_colang
 from nemoguardrails.context import (
     explain_info_var,
     generation_options_var,
@@ -100,6 +99,7 @@ from nemoguardrails.rails.llm.config import (
     OutputRailsStreamingConfig,
     RailsConfig,
 )
+from nemoguardrails.rails.llm.library_loader import iter_parsed_library_colang
 from nemoguardrails.rails.llm.options import (
     TOOL_RAIL_TYPES,
     GenerationLog,
@@ -371,8 +371,6 @@ class LLMRails(BaseGuardrails):
             self.config.flows.extend(default_flows)
 
             # We also need to load the content from the components library.
-            # Shared with admin discoverability via library_loader so both see
-            # the same walk + parse_colang_file results.
             for _module_name, _file, full_path, content in iter_parsed_library_colang(config.colang_version):
                 log.debug(f"Loading file: {full_path}")
 

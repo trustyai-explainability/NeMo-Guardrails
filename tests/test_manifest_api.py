@@ -126,13 +126,16 @@ def test_manifest_does_not_leak_env_var_values(monkeypatch):
     assert "internal-secret-host" not in response.text
 
 
-def test_manifest_lists_library_rail_modules_and_flows():
-    """The rails catalog lists built-in guardrail modules with their Colang flow names."""
+def test_manifest_lists_catalog_rails_and_surfaces():
+    """The rails catalog lists built-in rail manifests with their surface names."""
     response = client.get(MANIFEST_PATH)
 
-    rails = {r["name"]: r["flows"] for r in response.json()["rails"]}
-    assert rails["self_check"] == ["self check facts", "self check input", "self check output"]
+    rails = {r["name"]: r["surfaces"] for r in response.json()["rails"]}
+    assert rails["self_check.input_check"] == ["self check input"]
+    assert rails["self_check.facts"] == ["self check facts"]
+    assert rails["self_check.output_check"] == ["self check output"]
     assert rails["jailbreak_detection"] == ["jailbreak detection heuristics", "jailbreak detection model"]
+    assert "flows" not in response.json()["rails"][0]
 
 
 def test_manifest_rails_subpath_matches_parent():
@@ -170,30 +173,45 @@ def test_build_manifest_tolerates_no_fork_endpoints(monkeypatch, caplog):
     assert "TrustyAI" in caplog.text
 
 
-def test_discover_library_rails_skips_unparseable_file(tmp_path, monkeypatch, caplog):
-    """A library .co file that fails to parse is skipped; other modules are still listed."""
-    from nemoguardrails.rails.llm import library_loader
+def test_discover_library_rails_uses_injected_catalog():
+    """Rails discovery reads surface names from an injected RailCatalog, not Colang files."""
+    from nemoguardrails.manifests import (
+        ActionRef,
+        RailActions,
+        RailCatalog,
+        RailDirection,
+        RailManifest,
+        RailManifestRecord,
+        RailMetadata,
+        RailSpec,
+        RailSurface,
+    )
 
-    (tmp_path / "good").mkdir()
-    (tmp_path / "good" / "flows.co").write_text("define flow good flow\n  bot say hi\n")
-    (tmp_path / "broken").mkdir()
-    (tmp_path / "broken" / "flows.co").write_text("BROKEN")
+    action = ActionRef(name="demo_action", target="module:demo_action")
+    catalog = RailCatalog(
+        [
+            RailManifestRecord(
+                source="test.demo",
+                manifest=RailManifest(
+                    name="demo.rail",
+                    metadata=RailMetadata(display_name="Demo"),
+                    spec=RailSpec(
+                        actions=RailActions(refs=(action,)),
+                        surfaces=(
+                            RailSurface(name="demo surface b", direction=RailDirection.OUTPUT, action=action),
+                            RailSurface(name="demo surface a", direction=RailDirection.INPUT, action=action),
+                        ),
+                    ),
+                ),
+            )
+        ]
+    )
 
-    original_parse = library_loader.parse_colang_file
+    rails = manifest_module._discover_library_rails(catalog=catalog)
 
-    def parse_or_fail(filename, content, version):
-        if content == "BROKEN":
-            raise ValueError("secret-looking parser detail")
-        return original_parse(filename, content=content, version=version)
-
-    monkeypatch.setattr(library_loader, "parse_colang_file", parse_or_fail)
-
-    with caplog.at_level("WARNING", logger="nemoguardrails.rails.llm.library_loader"):
-        rails = {r.name: r.flows for r in manifest_module._discover_library_rails(library_path=str(tmp_path))}
-
-    assert rails == {"good": ["good flow"]}
-    assert "failed to parse (ValueError)" in caplog.text
-    assert "secret-looking parser detail" not in caplog.text
+    assert len(rails) == 1
+    assert rails[0].name == "demo.rail"
+    assert rails[0].surfaces == ["demo surface a", "demo surface b"]
 
 
 def test_manifest_is_wired_through_app_lifespan():
