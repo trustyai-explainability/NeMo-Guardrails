@@ -57,9 +57,7 @@ class ManifestRailModule(BaseModel):
     `scripts/filter_guardrails.py` simply lack a `rail.py` on disk and do not appear.
     """
 
-    name: str = Field(
-        description="Rail catalog manifest name, e.g. 'self_check.input_check' or 'jailbreak_detection'."
-    )
+    name: str = Field(description="Rail catalog manifest name, e.g. 'self_check.input_check' or 'jailbreak_detection'.")
     surfaces: List[str] = Field(
         default_factory=list,
         description=(
@@ -70,12 +68,14 @@ class ManifestRailModule(BaseModel):
 
 
 class ManifestAction(BaseModel):
-    """An action registered with the live server (fork-level / server-wide catalog)."""
+    """A built-in rail action declared in the engine-neutral rail catalog."""
 
-    name: str = Field(description="Action name as registered on the ActionDispatcher.")
+    name: str = Field(
+        description="Action name from a rail manifest ActionRef (same name ActionDispatcher registers).",
+    )
     source: str = Field(
-        default="unknown",
-        description="Source classification: 'built-in', 'custom', or 'unknown'.",
+        default="built-in",
+        description="Source classification; catalog-derived actions are always 'built-in'.",
     )
 
 
@@ -116,5 +116,8 @@ class CapabilityManifest(BaseModel):
     )
     actions: List[ManifestAction] = Field(
         default_factory=list,
-        description="Actions available on this server (union across loaded configs' ActionDispatchers).",
+        description=(
+            "Declared built-in rail actions from `default_rail_catalog().manifests` "
+            "(each manifest's `actions.refs`), not from loading mounted configs."
+        ),
     )

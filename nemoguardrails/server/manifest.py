@@ -24,11 +24,10 @@ from __future__ import annotations
 
 import inspect
 import logging
-import os
 from contextlib import asynccontextmanager
-from typing import AsyncIterator, Dict, List, Optional
+from typing import AsyncIterator, List, Optional
 
-from fastapi import APIRouter, FastAPI, HTTPException, Request
+from fastapi import APIRouter, FastAPI, Request
 
 from nemoguardrails import __version__
 from nemoguardrails.manifests import RailCatalog, default_rail_catalog
@@ -98,6 +97,7 @@ _FORK_INTEGRATION = TrustyAINemoCRDVersion(
     },
 )
 
+
 def _iter_routes(routes):
     """Recursively flatten a FastAPI/Starlette route tree."""
     for route in routes:
@@ -161,76 +161,22 @@ def _discover_library_rails(catalog: Optional[RailCatalog] = None) -> list[Manif
     ]
 
 
-def _discover_config_ids(app) -> list[str]:
-    """List guardrails config IDs via ``api.list_rails_config_ids`` (same as ``/v1/rails/configs``)."""
-    from nemoguardrails.server.api import list_rails_config_ids
+def _discover_catalog_actions(catalog: Optional[RailCatalog] = None) -> list[ManifestAction]:
+    """Discover declared built-in rail actions from the engine-neutral rail catalog.
 
-    config_ids = list_rails_config_ids(
-        app.rails_config_path,
-        single_config_mode=app.single_config_mode,
-        single_config_id=app.single_config_id,
-    )
-    if not config_ids and not app.single_config_mode and not os.path.isdir(app.rails_config_path):
-        log.warning(
-            "Rails config path %r is missing or not a directory; admin actions catalog will be empty",
-            app.rails_config_path,
-        )
-    return sorted(config_ids)
-
-
-def _actions_from_rails(rails) -> List[ManifestAction]:
-    """Extract action catalog entries from a live LLMRails ActionDispatcher."""
-    dispatcher = getattr(rails.runtime, "action_dispatcher", None)
-    if dispatcher is None:
-        return []
-
-    actions: List[ManifestAction] = []
-    for name in sorted(dispatcher.get_registered_actions()):
-        if hasattr(dispatcher, "is_manifest_action"):
-            source = "built-in" if dispatcher.is_manifest_action(name) else "custom"
-        else:
-            source = "unknown"
-        actions.append(ManifestAction(name=name, source=source))
-    return actions
-
-
-async def _load_rails(app, config_id: str):
-    """Load LLMRails via the server's shared cache (`_get_rails`)."""
-    from nemoguardrails.server.api import _get_rails
-
-    try:
-        return await _get_rails([config_id])
-    except ValueError as exc:
-        message = str(exc)
-        not_found = any(
-            fragment in message
-            for fragment in (
-                "No valid rails configuration found",
-                "Invalid config path",
-                "Invalid configuration ids",
-                "Access to the specified path is not allowed",
-                "Invalid config_id",
+    Derives action names from each manifest's ``actions.refs`` -- the same
+    declarations ``ActionDispatcher`` registers as lazy manifest actions --
+    without constructing LLMRails or walking mounted configs.
+    """
+    catalog = default_rail_catalog() if catalog is None else catalog
+    by_name: dict[str, ManifestAction] = {}
+    for manifest in catalog.manifests.values():
+        refs = manifest.actions.refs if manifest.actions is not None else ()
+        for action_ref in refs:
+            by_name.setdefault(
+                action_ref.name,
+                ManifestAction(name=action_ref.name, source="built-in"),
             )
-        )
-        if not_found:
-            raise HTTPException(
-                status_code=404,
-                detail=f"No guardrail configuration with id '{config_id}' found",
-            ) from exc
-        raise HTTPException(status_code=400, detail=message) from exc
-
-
-async def _discover_server_actions(app) -> List[ManifestAction]:
-    """Union of actions across discovered configs' live ActionDispatchers."""
-    by_name: Dict[str, ManifestAction] = {}
-    for config_id in _discover_config_ids(app):
-        try:
-            rails = await _load_rails(app, config_id)
-        except HTTPException:
-            log.warning("Skipping actions for config %r: failed to load", config_id)
-            continue
-        for action in _actions_from_rails(rails):
-            by_name.setdefault(action.name, action)
     return [by_name[name] for name in sorted(by_name)]
 
 
@@ -247,6 +193,7 @@ def build_manifest(app) -> CapabilityManifest:
             FORK_MANIFEST_TAG,
         )
 
+    catalog = default_rail_catalog()
     return CapabilityManifest(
         identity=ManifestIdentity(
             name=_FORK_NAME,
@@ -256,8 +203,8 @@ def build_manifest(app) -> CapabilityManifest:
         endpoints=endpoints,
         documentation=_FORK_DOCUMENTATION,
         integration=_FORK_INTEGRATION,
-        rails=_discover_library_rails(),
-        actions=[],
+        rails=_discover_library_rails(catalog=catalog),
+        actions=_discover_catalog_actions(catalog=catalog),
     )
 
 
@@ -288,13 +235,12 @@ router = APIRouter(tags=[FORK_MANIFEST_TAG], lifespan=_manifest_lifespan)
     response_model=CapabilityManifest,
     summary="Fork / server capability manifest (rails + actions).",
 )
-async def get_manifest(request: Request):
+def get_manifest(request: Request):
     """Return fork-level capabilities: identity, endpoints, docs, rails, and actions."""
     document = _get_manifest_document(request.app)
     if document is None:
         document = init_manifest(request.app)
     document.endpoints = _discover_fork_endpoints(request.app.routes)
-    document.actions = await _discover_server_actions(request.app)
     return document
 
 
@@ -314,8 +260,11 @@ def get_manifest_rails(request: Request):
 @router.get(
     MANIFEST_ACTIONS_PATH,
     response_model=List[ManifestAction],
-    summary="Actions registered on this server.",
+    summary="Built-in rail actions declared in this server build.",
 )
-async def get_manifest_actions(request: Request):
-    """Return the union of actions across loaded configs' ActionDispatchers."""
-    return await _discover_server_actions(request.app)
+def get_manifest_actions(request: Request):
+    """Return declared built-in rail actions from the engine-neutral rail catalog."""
+    document = _get_manifest_document(request.app)
+    if document is None:
+        document = init_manifest(request.app)
+    return document.actions

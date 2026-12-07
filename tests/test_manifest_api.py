@@ -22,7 +22,6 @@ import pytest
 pytest.importorskip("openai", reason="openai is required for server tests")
 from fastapi.testclient import TestClient
 
-from nemoguardrails import utils
 from nemoguardrails.server import api
 from nemoguardrails.server import manifest as manifest_module
 from nemoguardrails.server.manifest import (
@@ -147,19 +146,20 @@ def test_manifest_rails_subpath_matches_parent():
     assert rails.json() == parent.json()["rails"]
 
 
-def test_manifest_actions_subpath_returns_actions(monkeypatch):
-    """GET /admin/info/actions returns server-wide actions from loaded configs."""
-    monkeypatch.setattr(api.app, "single_config_mode", False)
-    monkeypatch.setattr(api.app, "rails_config_path", utils.get_examples_data_path("bots"))
-    init_manifest(api.app)
-
+def test_manifest_actions_subpath_returns_catalog_actions():
+    """GET /admin/info/actions returns declared built-in actions from the rail catalog."""
+    parent = client.get(MANIFEST_PATH)
     response = client.get(MANIFEST_ACTIONS_PATH)
 
     assert response.status_code == 200
     actions = response.json()
+    assert actions == parent.json()["actions"]
     assert isinstance(actions, list)
     assert len(actions) > 0
-    assert all("name" in action for action in actions)
+    by_name = {action["name"]: action for action in actions}
+    assert "self_check_input" in by_name
+    assert by_name["self_check_input"]["source"] == "built-in"
+    assert all(action["source"] == "built-in" for action in actions)
 
 
 def test_build_manifest_tolerates_no_fork_endpoints(monkeypatch, caplog):
@@ -173,8 +173,8 @@ def test_build_manifest_tolerates_no_fork_endpoints(monkeypatch, caplog):
     assert "TrustyAI" in caplog.text
 
 
-def test_discover_library_rails_uses_injected_catalog():
-    """Rails discovery reads surface names from an injected RailCatalog, not Colang files."""
+def test_discover_library_rails_and_actions_use_injected_catalog():
+    """Rails and actions discovery read from an injected RailCatalog, not live configs."""
     from nemoguardrails.manifests import (
         ActionRef,
         RailActions,
@@ -187,7 +187,8 @@ def test_discover_library_rails_uses_injected_catalog():
         RailSurface,
     )
 
-    action = ActionRef(name="demo_action", target="module:demo_action")
+    action_a = ActionRef(name="demo_action_a", target="module:demo_action_a")
+    action_b = ActionRef(name="demo_action_b", target="module:demo_action_b")
     catalog = RailCatalog(
         [
             RailManifestRecord(
@@ -196,10 +197,10 @@ def test_discover_library_rails_uses_injected_catalog():
                     name="demo.rail",
                     metadata=RailMetadata(display_name="Demo"),
                     spec=RailSpec(
-                        actions=RailActions(refs=(action,)),
+                        actions=RailActions(refs=(action_a, action_b)),
                         surfaces=(
-                            RailSurface(name="demo surface b", direction=RailDirection.OUTPUT, action=action),
-                            RailSurface(name="demo surface a", direction=RailDirection.INPUT, action=action),
+                            RailSurface(name="demo surface b", direction=RailDirection.OUTPUT, action=action_b),
+                            RailSurface(name="demo surface a", direction=RailDirection.INPUT, action=action_a),
                         ),
                     ),
                 ),
@@ -208,10 +209,30 @@ def test_discover_library_rails_uses_injected_catalog():
     )
 
     rails = manifest_module._discover_library_rails(catalog=catalog)
+    actions = manifest_module._discover_catalog_actions(catalog=catalog)
 
     assert len(rails) == 1
     assert rails[0].name == "demo.rail"
     assert rails[0].surfaces == ["demo surface a", "demo surface b"]
+    assert [(action.name, action.source) for action in actions] == [
+        ("demo_action_a", "built-in"),
+        ("demo_action_b", "built-in"),
+    ]
+
+
+def test_manifest_actions_do_not_initialize_configs(monkeypatch):
+    """Action discovery must not construct LLMRails / call `_get_rails`."""
+
+    async def fail_get_rails(*_args, **_kwargs):
+        raise AssertionError("_get_rails must not be called during action discovery")
+
+    monkeypatch.setattr(api, "_get_rails", fail_get_rails)
+    init_manifest(api.app)
+
+    response = client.get(MANIFEST_ACTIONS_PATH)
+
+    assert response.status_code == 200
+    assert any(action["name"] == "self_check_input" for action in response.json())
 
 
 def test_manifest_is_wired_through_app_lifespan():
@@ -243,4 +264,5 @@ def test_lifespan_tolerates_missing_rails_config_path(monkeypatch):
         manifest = live_client.get(MANIFEST_PATH)
         assert manifest.status_code == 200
         assert "configs" not in manifest.json()
-        assert manifest.json()["actions"] == []
+        # Catalog actions are independent of mounted configs.
+        assert any(action["name"] == "self_check_input" for action in manifest.json()["actions"])
