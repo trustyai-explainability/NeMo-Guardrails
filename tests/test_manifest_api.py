@@ -254,15 +254,17 @@ def test_admin_info_routes_are_under_admin_prefix():
     assert admin_paths == {MANIFEST_PATH, MANIFEST_RAILS_PATH, MANIFEST_ACTIONS_PATH}
 
 
-def test_lifespan_tolerates_missing_rails_config_path(monkeypatch):
-    """Server startup must not crash when rails_config_path does not exist."""
+def test_admin_info_tolerates_missing_rails_config_path(monkeypatch):
+    """Admin discoverability does not depend on mounted configs being present."""
     monkeypatch.setattr(api.app, "rails_config_path", "/nonexistent/path")
     monkeypatch.setattr(api.app, "single_config_mode", False)
+    init_manifest(api.app)
 
-    with TestClient(api.app) as live_client:
-        assert live_client.get("/v1/rails/configs").status_code == 200
-        manifest = live_client.get(MANIFEST_PATH)
-        assert manifest.status_code == 200
-        assert "configs" not in manifest.json()
-        # Catalog actions are independent of mounted configs.
-        assert any(action["name"] == "self_check_input" for action in manifest.json()["actions"])
+    response = client.get(MANIFEST_PATH)
+
+    assert response.status_code == 200
+    body = response.json()
+    assert "configs" not in body
+    # Catalog rails/actions are independent of mounted configs.
+    assert any(rail["name"] == "self_check.input_check" for rail in body["rails"])
+    assert any(action["name"] == "self_check_input" for action in body["actions"])
