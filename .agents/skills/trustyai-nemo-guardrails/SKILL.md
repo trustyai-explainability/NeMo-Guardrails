@@ -27,12 +27,15 @@ install step is required beyond having the repo cloned.
 
 ## Admin Discoverability Endpoints
 
-Paths are defined in `nemoguardrails/server/manifest.py`. They live under
-`/admin/*` so the operator admin kube-rbac-proxy (Service port 444) gates them.
+These paths are served by the fork-only RHAI-517 server module
+(`nemoguardrails/server/manifest.py`, from PR #69). They live under `/admin/*`
+so the operator admin kube-rbac-proxy (Service port 444) gates them. If a
+checkout or image predates that change, the paths 404 — treat that as a
+version mismatch, not as a reason to invent fields.
 
 | Path | Returns |
 | --- | --- |
-| `GET /admin/info` | Fork capability document: identity, TrustyAI-tagged endpoints, documentation pointers, CRD integration metadata, built-in rails, and declared built-in rail actions. Does **not** include per-config payloads. |
+| `GET /admin/info` | Fork capability document: identity, TrustyAI-tagged endpoints (each with `path` / `method` / `description` / `deprecated`), documentation pointers, CRD integration metadata, built-in rails, and declared built-in rail actions. Does **not** include per-config payloads. |
 | `GET /admin/info/rails` | Built-in rails from `default_rail_catalog().manifests`: each entry is a rail manifest `name` plus its `surfaces` (same as `rails` on the parent). Not Colang flow inventories and not a filesystem walk of `.co` files. |
 | `GET /admin/info/actions` | Declared built-in rail actions derived from each catalog manifest's `actions.refs` (same as `actions` on the parent). Not a union of live ActionDispatchers across mounted configs, and does not call `_get_rails()`. |
 
@@ -132,16 +135,19 @@ error, and use the guidance below.
    here; those are outside this fork-level catalog.
 4. For mounted config ids, call `GET /v1/rails/configs` on the main `/v1`
    surface, not `/admin/info`.
-5. To learn what response fields mean, read
-   `nemoguardrails/server/schemas/manifest.py` in the checkout
-   (`CapabilityManifest`, `ManifestRailModule`, `ManifestAction`, etc.) and
-   tell the user the checkout may not match the deployment. Do **not** expect
+5. Prefer the live JSON as the field contract. Optionally read
+   `nemoguardrails/server/schemas/manifest.py` when that file exists in the
+   checkout (`CapabilityManifest`, `ManifestRailModule`, `ManifestAction`,
+   `ManifestEndpoint`, etc.), and tell the user the checkout may not match
+   the deployment. If the schema file is missing, stay with the live response
+   plus this skill — do not invent older shapes such as per-config summaries,
+   rail `flows`, or ActionDispatcher-derived actions. Do **not** expect
    `/openapi.json` on the admin port: kube-rbac-proxy-admin only allows
    `/admin/*`. On a local unproxied server, `/openapi.json` on that process is
    fine if needed.
 6. Quote the response field values directly (exact endpoint paths,
-   rail/action names, and behavioral contract text) instead of paraphrasing
-   from memory or static docs.
+   `deprecated` flags, rail/action names, and behavioral contract text)
+   instead of paraphrasing from memory or static docs.
 
 ## Related Skills
 
