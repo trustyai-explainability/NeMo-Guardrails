@@ -52,14 +52,19 @@ is not part of `/admin/info`.
 on the public listener only and must not be used for `/admin/*`.
 
 **Today:** many deployments still have **no admin Route**. The public Route
-fronts only the main API. The operand `NetworkPolicy` admits ingress on the
-public listener only and **never** on the admin listener (8444 / Service port
-444). Cluster-internal `*.svc:444` URLs therefore do not help a workstation
-agent, and `oc port-forward` to `:444` is unreliable.
+fronts only the main API. Operand `NetworkPolicy` behavior depends on
+placement:
 
-Until an admin Route exists, prefer a **local `nemoguardrails server`** for
-live JSON, or fall back to `CLAUDE.md` — do not treat in-cluster admin URLs as
-reachable from outside the cluster.
+- **Default same-namespace placement + auth:** admits the listeners the
+  Service publishes, including the admin listener (8444 / Service port 444)
+  for callers in that namespace.
+- **AI Gateway shared-infra placement:** public listener only; the admin
+  listener is **not** granted.
+
+Either way, cluster-internal `*.svc:444` URLs do not help a **workstation**
+agent. Until an admin Route exists, prefer a **local `nemoguardrails server`**
+for live JSON, or fall back to `CLAUDE.md` — do not treat in-cluster admin
+URLs as reachable from outside the cluster.
 
 ## Finding The Endpoints
 
@@ -82,10 +87,11 @@ reachable from outside the cluster.
    `/admin/info/actions`). No proxy or token. Use this for workstation agents
    when no admin Route is available.
 
-3. **Do not rely on port-forward to Service port 444** as the primary path.
-   It may work on some clusters and hang on others once NetworkPolicy is
-   present. If the user already has a working forward, you may use it; if it
-   fails once, stop and use (2) or the fallback below.
+3. **Do not rely on port-forward to Service port 444** as the primary path
+   for workstation agents. It can work on some clusters (especially
+   same-namespace installs) and hang or fail on others. If the user already
+   has a working forward, you may use it; if it fails once, stop and use (2)
+   or the fallback below.
 
 ## Handling Failures
 
@@ -95,8 +101,11 @@ error, and use the guidance below.
 - **No admin Route / only `*.svc:444` from a workstation.** Expected until the
   operator exposes admin. Use a local server or `CLAUDE.md`.
 - **Connection refused, DNS failure, timeout, or port-forward hang against
-  `:444`.** Assume admin is not ingress-reachable (no Route / NetworkPolicy),
-  not that the pod is necessarily down. Prefer local server or `CLAUDE.md`.
+  `:444`.** From a workstation, assume admin is not externally reachable (no
+  admin Route; annotation may still be cluster-DNS only), not that the pod is
+  necessarily down. In-cluster callers may still reach `:444` on
+  same-namespace + auth installs. Prefer local server or `CLAUDE.md` for
+  workstation agents.
 - **404 on an admin URL.** Image may predate these endpoints, or the request
   hit the main port (443), which returns 404 outside `/v1/*`. Don't second-guess
   with the checkout's path constants; the deployment may be on a different
