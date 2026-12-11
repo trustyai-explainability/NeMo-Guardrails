@@ -974,9 +974,11 @@ async def guardrail_check(body: GuardrailCheckRequest, request: Request):
 # Include fork-specific checks endpoint router
 from nemoguardrails.server.checks import LegacyChecksDeprecationMiddleware  # noqa: E402
 from nemoguardrails.server.checks import router as checks_router  # noqa: E402
+from nemoguardrails.server.manifest import router as manifest_router  # noqa: E402
 
 app.include_router(checks_router)
 app.add_middleware(LegacyChecksDeprecationMiddleware)
+app.include_router(manifest_router)
 
 
 # By default, there are no challenges
