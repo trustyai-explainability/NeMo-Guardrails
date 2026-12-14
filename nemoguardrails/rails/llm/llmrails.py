@@ -77,7 +77,6 @@ from nemoguardrails.exceptions import (
     StreamingNotSupportedError,
 )
 from nemoguardrails.header_forwarding import (
-    needs_runtime_auth,
     set_llm_needs_runtime_auth,
 )
 from nemoguardrails.kb.kb import KnowledgeBase
@@ -609,9 +608,6 @@ class LLMRails(BaseGuardrails):
         else:
             log.info("No main LLM specified in the config and no LLM provided via constructor.")
 
-        # Fork: register runtime auth flags for header forwarding on each model.
-        self._register_runtime_auth(plan, resources)
-
         llms = {}
         for model_type, model in resources.specialized_models.items():
             model_name = f"{model_type}_llm"
@@ -626,18 +622,65 @@ class LLMRails(BaseGuardrails):
         if resources.caches:
             self.runtime.register_action_param("model_caches", resources.caches)
 
-    def _register_runtime_auth(self, plan, resources):
-        """Register header-forwarding runtime auth flags on each constructed model."""
-        from nemoguardrails.llm.models.resources import prepare_model_kwargs
+        # Fork: register runtime auth flags for header forwarding on each model.
+        # Runs after the model binding loop so that wrapper models (set by
+        # configuration initialization hooks) are included.
+        self._register_runtime_auth(plan, resources)
 
+    def _register_runtime_auth(self, plan, resources):
+        """Register header-forwarding runtime auth flags on each constructed model.
+
+        A model needs runtime auth when no API key is available from the config,
+        model parameters, or standard provider environment variables, meaning
+        auth will arrive at call time via forwarded request headers.
+
+        Only the first config of each specialized type is considered (matching
+        the ``setdefault`` semantics used by ``build_model_resources``), so a
+        later duplicate config cannot overwrite the first model's auth flag.
+        Both the bound model (which may be a wrapper set by an initialization
+        hook) and the raw resource model are registered so the auth flag is
+        present regardless of which reference ``llm_call`` receives.
+        """
         if self.llm is not None and plan.main_config is not None:
-            kwargs = prepare_model_kwargs(plan.main_config)
-            set_llm_needs_runtime_auth(self.llm, needs_runtime_auth(kwargs))
+            set_llm_needs_runtime_auth(self.llm, self._config_needs_runtime_auth(plan.main_config))
+
+        registered_types: set = set()
         for config in plan.specialized_configs:
-            model = resources.specialized_models.get(config.type)
-            if model is not None:
-                kwargs = prepare_model_kwargs(config)
-                set_llm_needs_runtime_auth(model, needs_runtime_auth(kwargs))
+            if config.type in registered_types:
+                continue
+            registered_types.add(config.type)
+            raw_model = resources.specialized_models.get(config.type)
+            if raw_model is None:
+                continue
+            auth = self._config_needs_runtime_auth(config)
+            set_llm_needs_runtime_auth(raw_model, auth)
+            # Also register on the bound model used during invocation
+            # (may be a wrapper set by a configuration initialization hook).
+            bound_model = getattr(self, f"{config.type}_llm", None)
+            if bound_model is not None and bound_model is not raw_model:
+                set_llm_needs_runtime_auth(bound_model, auth)
+
+    @staticmethod
+    def _config_needs_runtime_auth(config) -> bool:
+        """Check whether a model config requires runtime auth from request headers.
+
+        Returns True when no API key can be resolved from the explicit
+        ``api_key_env_var``, the model parameters, or the framework's standard
+        provider environment variables — implying the model is behind a gateway
+        that supplies auth via forwarded HTTP request headers.
+        """
+        if config.api_key_env_var and os.environ.get(config.api_key_env_var):
+            return False
+        if config.parameters and config.parameters.get("api_key"):
+            return False
+        try:
+            from nemoguardrails.llm.frameworks.default import _resolve_api_key
+
+            if _resolve_api_key(config.engine):
+                return False
+        except ImportError:
+            pass
+        return True
 
     def _get_embeddings_search_provider_instance(
         self, esp_config: Optional[EmbeddingSearchProvider] = None

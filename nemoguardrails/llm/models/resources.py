@@ -144,25 +144,12 @@ def resolve_model_resources(
 
 
 def prepare_model_kwargs(model: Model) -> Dict[str, Any]:
-    """Resolve an optional environment credential without mutating configuration.
-
-    When no ``api_key_env_var`` is configured, delegates to the fork's header
-    forwarding module to set a sentinel API key so that real auth can arrive
-    via forwarded request headers at call time.
-    """
+    """Resolve an optional environment credential without mutating configuration."""
     kwargs = dict(model.parameters or {})
     if model.api_key_env_var:
         api_key = os.environ.get(model.api_key_env_var)
         if api_key:
             kwargs["api_key"] = api_key
-            kwargs["openai_api_key"] = api_key
-    else:
-        try:
-            from nemoguardrails.header_forwarding import ensure_api_key_for_forwarding
-
-            kwargs = ensure_api_key_for_forwarding(kwargs)
-        except ImportError:
-            pass
     return kwargs
 
 
