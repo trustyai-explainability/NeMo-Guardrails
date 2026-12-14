@@ -56,7 +56,7 @@ def setup_test_config():
     api.app.default_config_id = "simple_rails"
     api.app.single_config_mode = False
     with patch(
-        "nemoguardrails.rails.llm.llmrails.init_llm_model",
+        "nemoguardrails.llm.models.resources.init_llm_model",
         side_effect=_mock_init_llm_model,
     ):
         yield
