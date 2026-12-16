@@ -6,18 +6,21 @@ name: k8s-tests on Kind
 # deploy the server this repository's code builds, and the checks have to see it serve the
 # configuration the operator mounts for it.
 #
-# A run is gated on the `ok-to-test` label: a maintainer with write access adds it to the pull
-# request and the suite starts. The label stays in force for later pushes to that pull request,
-# so each push re-runs the suite. Without the label the suite job is skipped and the pull
-# request's code is never built here. `workflow_dispatch` is the other way in and always runs.
-# A skipped job counts as passing for a required status check, so to gate merges on this, make
-# the "k8s-tests gate" job a required status check in the branch protection rules: it passes
-# only when the suite job succeeded.
+# The suite runs when a user with write access comments `/ok-to-test` on a pull request, and
+# only then: pushes do not start it, so to run it again after a push the command is repeated.
+# Re-running a comment's run is refused for the same reason: it looks the head up again, and the
+# head may have moved since the comment was admitted. A comment from anyone else is ignored, and
+# the pull request's code is never built for it. `workflow_dispatch` is the other way in and
+# always runs. The labels that mirror this admission come from ok-to-test-admission.yml.
+#
+# A comment event checks out the default branch and cannot report a check on the pull request,
+# so the authorize job looks up the pull request's head, and the gate job publishes its result
+# as the commit status "k8s-tests gate" on that head. To gate merges on it, require that status
+# in the branch protection rules: it is published only for an authorized run, and it succeeds
+# only when the suite succeeded.
 on:
-  pull_request:
-    # `labeled` is what starts the run when the label is added; `synchronize` re-runs a labelled
-    # pull request when it is pushed to.
-    types: [opened, synchronize, reopened, labeled]
+  issue_comment:
+    types: [created]
   workflow_dispatch:
     inputs:
       k8s_tests_ref:
@@ -32,11 +35,6 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  # One run per pull request; a new push cancels the run it supersedes.
-  group: k8s-tests-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
-
 env:
   K8S_TESTS_REPO_URL: https://github.com/trustyai-explainability/k8s-tests.git
   # The k8s-tests branch that carries the `nemo` section, for now: this run tests the suite as it is
@@ -49,16 +47,82 @@ env:
   OPERATOR_REF: ${{ github.event.inputs.trustyai_service_operator_ref || '5c8fade22739ceb2efd15897768965677ae7705f' }}
 
 jobs:
-  k8s-tests:
-    name: k8s-tests on Kind
-    # The `ok-to-test` label is the gate: only a user with write access can add it, so this covers
-    # forks as well as same-repository branches. Adding any other label to a labelled pull request
-    # does not start a second run.
+  authorize:
+    name: Check the commenter and the pull request head
+    # Only a user with write access may start the suite, and only with a `/ok-to-test` comment on
+    # a pull request (or a manual dispatch). Any other comment never gets past this job.
     if: >-
       github.event_name == 'workflow_dispatch' ||
-      (contains(github.event.pull_request.labels.*.name, 'ok-to-test') &&
-        (github.event.action != 'labeled' || github.event.label.name == 'ok-to-test'))
+      (github.event_name == 'issue_comment' && github.event.issue.pull_request &&
+        startsWith(github.event.comment.body, '/ok-to-test'))
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      allowed: ${{ steps.check.outputs.allowed }}
+      head_sha: ${{ steps.check.outputs.head_sha }}
+      head_repo: ${{ steps.check.outputs.head_repo }}
+    steps:
+      - name: Check write access and find the pull request head
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          ACTOR: ${{ github.event.comment.user.login || github.actor }}
+          PR_NUMBER: ${{ github.event.issue.number }}
+          COMMENT: ${{ github.event.comment.body }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          permission=$(gh api "repos/${REPO}/collaborators/${ACTOR}/permission" --jq '.permission')
+          case "${permission}" in
+            admin | maintain | write) ;;
+            *)
+              echo "::notice::${ACTOR} has ${permission} access; only a user with write access can run the suite"
+              echo "allowed=false" >> "${GITHUB_OUTPUT}"
+              exit 0
+              ;;
+          esac
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            head_sha="${GITHUB_SHA}"
+            head_repo="${REPO}"
+          else
+            # The command is the first line of the comment, and nothing else on that line.
+            first_line=$(printf '%s\n' "${COMMENT}" | head -n 1 | tr -d '\r' | sed 's/[[:space:]]*$//')
+            if [ "${first_line}" != "/ok-to-test" ]; then
+              echo "allowed=false" >> "${GITHUB_OUTPUT}"
+              exit 0
+            fi
+            # A re-run reuses the comment, not the head it was admitted for: this lookup would
+            # return the head as it is now, which may have moved since the comment. Comment again.
+            if [ "${RUN_ATTEMPT}" -gt 1 ]; then
+              echo "::notice::attempt ${RUN_ATTEMPT} of a /ok-to-test run is not admitted; comment /ok-to-test again to run the current head"
+              echo "allowed=false" >> "${GITHUB_OUTPUT}"
+              exit 0
+            fi
+            pull=$(gh api "repos/${REPO}/pulls/${PR_NUMBER}")
+            head_sha=$(jq -r '.head.sha' <<<"${pull}")
+            # A fork's head lives in the fork; a deleted fork falls back to the base repository.
+            head_repo=$(jq -r '.head.repo.full_name // .base.repo.full_name' <<<"${pull}")
+          fi
+          echo "${ACTOR} has ${permission} access; running the suite for ${head_sha}"
+          echo "allowed=true" >> "${GITHUB_OUTPUT}"
+          echo "head_sha=${head_sha}" >> "${GITHUB_OUTPUT}"
+          echo "head_repo=${head_repo}" >> "${GITHUB_OUTPUT}"
+
+  k8s-tests:
+    name: k8s-tests on Kind
+    # Runs only for an authorized `/ok-to-test` comment or a manual dispatch, which covers forks
+    # as well as same-repository branches.
+    needs: [authorize]
+    if: needs.authorize.outputs.allowed == 'true'
+    runs-on: ubuntu-latest
+    # One suite run per pull request; a new `/ok-to-test` or dispatch cancels the run it supersedes.
+    concurrency:
+      group: k8s-tests-${{ github.workflow }}-${{ github.event.issue.number || github.ref }}
+      cancel-in-progress: true
     # The NeMo Guardrails image is a Python build with its extras and a model download, the operator
     # images are Go builds, and the checks wait for the server to roll out; this is the ceiling for a
     # hang, not an estimate of the run.
@@ -77,7 +141,9 @@ jobs:
       ENGINE: docker
       KIND_PROVIDER: docker
       KIND_CLUSTER: trustyai
-      NEMO_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      NEMO_SHA: ${{ needs.authorize.outputs.head_sha }}
+      # The repository the head commit lives in: the fork for a fork pull request.
+      NEMO_HEAD_REPO: ${{ needs.authorize.outputs.head_repo }}
     steps:
       - name: Harden the runner (Audit all outbound calls)
         uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
@@ -85,12 +151,12 @@ jobs:
           egress-policy: audit
 
       - name: Check out the NeMo Guardrails pull request
-        # The pull request's head, not the merge commit `actions/checkout` picks by default on
-        # pull_request events. The image is built from this checkout and the summary names
+        # The pull request's head, which the authorize job looked up: a comment event checks out the
+        # default branch by default. The image is built from this checkout and the summary names
         # NEMO_SHA, so both have to be the same commit.
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ needs.authorize.outputs.head_sha }}
           persist-credentials: false
 
       - name: Free the disk the build does not need
@@ -183,9 +249,9 @@ jobs:
         # serves the configuration mounted for it. It writes reports/report.html, which is
         # self-contained, and reports/junit.xml, which the summary below is rendered from.
         # --keep-resources leaves the NemoGuardrails resource and its namespace on the cluster after
-        # the checks finish, so the diagnostics step below can read them. The flag is used rather than
-        # the KEEP_RESOURCES variable: the CLI resets that variable before the subcommand reads it.
-        # The Kind cluster is discarded with the run, so nothing outlives it.
+        # the checks finish, so the diagnostics step below can read them. The flag is used rather
+        # than the KEEP_RESOURCES variable: the CLI resets that variable before the subcommand reads
+        # it. The Kind cluster is discarded with the run, so nothing outlives it.
         run: |
           mkdir -p reports
           uv run k8s-tests test --section nemo --keep-resources --pytest-args "--junitxml=reports/junit.xml"
@@ -230,7 +296,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: k8s-tests-report-${{ github.event.pull_request.number || github.run_id }}
+          name: k8s-tests-report-${{ github.event.issue.number || github.run_id }}
           path: ${{ runner.temp }}/k8s-tests/reports/
           if-no-files-found: warn
           retention-days: 30
@@ -249,7 +315,7 @@ jobs:
           {
             echo "### k8s-tests on Kind, nemo section (k8s-tests at \`${K8S_TESTS_REF}\`)"
             echo
-            echo "Tested [NeMo Guardrails at \`${NEMO_SHA}\`](https://github.com/${GITHUB_REPOSITORY}/commit/${NEMO_SHA}) with [trustyai-service-operator at \`${operator_sha}\`](https://github.com/trustyai-explainability/trustyai-service-operator/commit/${operator_sha})."
+            echo "Tested [NeMo Guardrails at \`${NEMO_SHA}\`](https://github.com/${NEMO_HEAD_REPO}/commit/${NEMO_SHA}) with [trustyai-service-operator at \`${operator_sha}\`](https://github.com/trustyai-explainability/trustyai-service-operator/commit/${operator_sha})."
             echo
             uv run k8s-tests summary reports/junit.xml ||
               echo "_The summary could not be rendered; \`report.html\` in the artifact is the record._"
@@ -264,21 +330,44 @@ jobs:
           } >> "${GITHUB_STEP_SUMMARY}"
 
   k8s-tests-gate:
-    # The status check to require in branch protection. A skipped job counts as passing, so this job
-    # reads the suite's result: it passes only when the suite ran and succeeded. On a pull request
-    # without the ok-to-test label it stays failed until a maintainer adds the label.
+    # The status to require in branch protection: "k8s-tests gate" on the pull request head. It is
+    # published only for an authorized `/ok-to-test` comment, so an unrelated comment or an
+    # unauthorized one changes nothing, and a required status with no result waits until a run.
     name: k8s-tests gate
-    if: always()
-    needs: [k8s-tests]
+    if: >-
+      always() && github.event_name == 'issue_comment' &&
+      needs.authorize.result == 'success' && needs.authorize.outputs.allowed == 'true'
+    needs: [authorize, k8s-tests]
     runs-on: ubuntu-latest
+    permissions:
+      statuses: write
+    env:
+      SUITE_RESULT: ${{ needs.k8s-tests.result }}
+      HEAD_SHA: ${{ needs.authorize.outputs.head_sha }}
+      REPO: ${{ github.repository }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      GH_TOKEN: ${{ github.token }}
     steps:
-      - name: Require the suite to have run and succeeded
-        env:
-          SUITE_RESULT: ${{ needs.k8s-tests.result }}
+      - name: Publish the gate result on the pull request head
         run: |
-          if [ "${SUITE_RESULT}" = "success" ]; then
-            echo "k8s-tests on Kind succeeded"
+          set -euo pipefail
+          if [ "${SUITE_RESULT}" = "cancelled" ]; then
+            # A newer /ok-to-test cancelled this run, and its own gate reports the head. Publishing
+            # here would mark the head failed while the replacement is still running.
+            echo "::notice::the suite was superseded by a newer /ok-to-test; not publishing for ${HEAD_SHA}"
             exit 0
           fi
-          echo "::error::k8s-tests on Kind result is '${SUITE_RESULT}', not 'success'. Add the ok-to-test label so the suite runs, and fix it if it failed."
-          exit 1
+          if [ "${SUITE_RESULT}" = "success" ]; then
+            state=success
+            description="The k8s-tests suite passed."
+          else
+            state=failure
+            description="The k8s-tests suite did not pass (${SUITE_RESULT})."
+          fi
+          gh api "repos/${REPO}/statuses/${HEAD_SHA}" \
+            -f state="${state}" \
+            -f context="k8s-tests gate" \
+            -f description="${description}" \
+            -f target_url="${RUN_URL}" >/dev/null
+          echo "published ${state} for ${HEAD_SHA}"
+          [ "${state}" = "success" ]

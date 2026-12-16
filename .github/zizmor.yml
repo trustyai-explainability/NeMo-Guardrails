@@ -1,4 +1,14 @@
 rules:
+  # k8s-tests.yml and ok-to-test-admission.yml run on issue_comment, and the admission workflow
+  # also on pull_request_target, so a `/ok-to-test` comment on a fork pull request can start the
+  # suite. Both are deliberate and safe: neither trigger path checks out or runs pull request code
+  # from those events. The admission workflow only reads the event payload and calls the labels and
+  # permission APIs from the default branch, and the suite checks out the pull request head only
+  # after the authorize job confirmed the commenter has write access.
+  dangerous-triggers:
+    ignore:
+      - k8s-tests.yml
+      - ok-to-test-admission.yml
   unpinned-uses:
     config:
       policies:
